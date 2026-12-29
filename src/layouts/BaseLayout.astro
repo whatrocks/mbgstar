@@ -4,11 +4,14 @@ import '../styles/global.css';
 interface Props {
   title?: string;
   description?: string;
+  /** Keep the page out of search results. */
+  noindex?: boolean;
 }
 
 const {
   title = 'Money Back Guarantee*',
-  description = 'Money Back Guarantee*'
+  description = 'Money Back Guarantee*',
+  noindex = false
 } = Astro.props;
 
 const path = Astro.url.pathname.replace(/\/$/, '');
@@ -28,6 +31,7 @@ const navLinks = [
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    {noindex && <meta name="robots" content="noindex" />}
     <meta name="theme-color" content="#c0362c" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

@@ -1,0 +1,621 @@
+---
+/*
+ * Harmony practice for the a cappella intro to Wake-Up Call. For the band:
+ * nothing links here, and it's kept out of search results.
+ */
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { midi, notesFor, parts, range, sections } from '../data/wake-up-call-harmony';
+
+/** Semitones to pixels in the picture of the notes. */
+const STEP = 2.2;
+const NOTE = 19;
+
+const lows = parts.map((_, p) => midi(range(p)[0]));
+const laneHeights = parts.map((_, p) => Math.round((midi(range(p)[1]) - lows[p]) * STEP + NOTE));
+
+/** Where each syllable sits across the picture. Long notes and rests are squeezed so the words fit a phone. */
+const charts = sections.map((section) => {
+  let x = 0;
+  let clock = section.syllables[0].at;
+  const spots = section.syllables.map((syllable) => {
+    if (syllable.at > clock) x += 0.3;
+    const spot = { x, w: Math.max(0.27 * syllable.text.length, 0.9 * Math.min(syllable.len, 1.6), 0.8) };
+    x += spot.w;
+    clock = syllable.at + syllable.len;
+    return spot;
+  });
+  return {
+    ...section,
+    columns: section.syllables.map((syllable, i) => ({
+      text: syllable.text,
+      left: (spots[i].x / x) * 100,
+      width: (spots[i].w / x) * 100
+    })),
+    lanes: parts.map((_, p) =>
+      notesFor(section, p).map((note) => ({ name: note[0], bottom: (midi(note) - lows[p]) * STEP }))
+    )
+  };
+});
+---
+
+<BaseLayout
+  title="Wake-Up Call harmonies — Money Back Guarantee*"
+  description="Harmony practice for the a cappella intro to Wake-Up Call."
+  noindex
+>
+  <section class="section">
+    <div class="wrap harmony" id="harmony">
+      <h1 class="section-title">Wake-Up Call</h1>
+      <p class="byline">The five-part intro</p>
+
+      <div class="tabs" role="group" aria-label="What to sing">
+        <button type="button" data-pick="all" aria-pressed="true">All of it</button>
+        {sections.map((section) => (
+          <button type="button" data-pick={section.id} aria-pressed="false">{section.label}</button>
+        ))}
+      </div>
+
+      <div class="charts">
+        {charts.map((chart, c) => (
+          <div class="chart" data-chart={chart.id} hidden={c > 0}>
+            <h2>{chart.title}</h2>
+            <div class="visually-hidden">
+              {parts.map((part, p) => (
+                <p>{part.name}: {chart.columns.map((column, i) => `${column.text} ${chart.lanes[p][i].name}`).join(', ')}</p>
+              ))}
+            </div>
+            <div class="lanes" aria-hidden="true">
+              {parts.map((part, p) => (
+                <div class="lane" data-lane={p} data-part={part.id}>
+                  <span class="lane-name">{part.name}</span>
+                  <div class="lane-notes" style={`height:${laneHeights[p]}px`}>
+                    {chart.columns.map((column, i) => (
+                      <span
+                        class="note"
+                        data-syllable={i}
+                        style={`left:${column.left}%;width:${column.width}%;bottom:${chart.lanes[p][i].bottom}px`}
+                      ><b>{chart.lanes[p][i].name}</b></span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              <div class="lane lane--words">
+                <span class="lane-name"></span>
+                <div class="lane-notes">
+                  {chart.columns.map((column, i) => (
+                    <span class="word" data-syllable={i} style={`left:${column.left}%;width:${column.width}%`}>{column.text}</span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div class="transport">
+        <button class="button button--black play" type="button" id="play">Play</button>
+        <div class="tabs speed" role="group" aria-label="Speed">
+          <button type="button" data-speed="0.65" aria-pressed="false">Slow</button>
+          <button type="button" data-speed="0.82" aria-pressed="false">Medium</button>
+          <button type="button" data-speed="1" aria-pressed="true">Full speed</button>
+          <button type="button" id="click" aria-pressed="false">Click</button>
+        </div>
+      </div>
+
+      <ul class="parts">
+        {parts.map((part, p) => (
+          <li data-part={part.id} data-row={p}>
+            <button class="part-switch" type="button" role="switch" aria-checked="true" data-switch={p}>
+              <span class="knob" aria-hidden="true"></span>
+              <span class="part-text">
+                <span class="part-name">{part.name}</span>
+                <span class="part-hint">{part.hint}</span>
+              </span>
+            </button>
+            <button class="part-small" type="button" data-only={p} aria-pressed="false" aria-label={`Only ${part.name}`}>Only</button>
+            <button class="part-small" type="button" data-hum={p} aria-label={`Hear the first note for ${part.name}`}>First note</button>
+          </li>
+        ))}
+      </ul>
+      <button class="button button--outline button--small" type="button" id="everyone">Everyone on</button>
+
+      <p class="about-parts">
+        The lead comes from our rehearsal recordings. The other four parts are new, so change whatever doesn’t sit right.
+        The band comes in on the C right after “kids.”
+      </p>
+      <p class="about-parts">No sound on your phone? Turn off silent mode and turn the volume up.</p>
+    </div>
+  </section>
+</BaseLayout>
+
+<script>
+  import { bpm, parts, notesFor, sections, type Section } from '../data/wake-up-call-harmony';
+  import { buildChoir, hum, sing, tick, type Choir } from '../scripts/harmony-player';
+
+  const root = document.querySelector<HTMLElement>('#harmony')!;
+  const all = <T extends HTMLElement>(selector: string) => [...root.querySelectorAll<T>(selector)];
+  const playButton = root.querySelector<HTMLButtonElement>('#play')!;
+  const clickButton = root.querySelector<HTMLButtonElement>('#click')!;
+
+  const COUNT_IN = 4;
+  const on = parts.map(() => true);
+  let pick = 'all';
+  let speed = 1;
+  let click = false;
+
+  let ctx: AudioContext | undefined;
+  let humming: Choir | undefined;
+  /** What's playing now: the choir, and every section written into its future so far. */
+  let run:
+    | { choir: Choir; clicks: GainNode; spb: number; timeline: { section: Section; at: number }[]; next: number; end: number; timer: number; frame: number }
+    | undefined;
+
+  /** The audio engine has to start inside a tap, or phones keep it silent. */
+  function audio() {
+    if (!ctx) {
+      // Play through the silent switch on iPhones that allow it, like a music app would.
+      const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+      if (session) session.type = 'playback';
+      ctx = new AudioContext();
+      ctx.addEventListener('statechange', () => {
+        // A phone call or another app took the sound away.
+        if (ctx?.state !== 'running' && run && ctx!.currentTime > run.timeline[0].at) stop();
+      });
+    }
+    if (ctx.state !== 'running') void ctx.resume();
+    return ctx;
+  }
+
+  function release(choir: Choir | undefined) {
+    if (!choir || !ctx) return;
+    choir.output.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
+    setTimeout(() => {
+      choir.output.disconnect();
+      for (const voice of choir.voices) for (const tone of voice.tones) tone.stop();
+    }, 200);
+  }
+
+  const playlist = () => (pick === 'all' ? sections : sections.filter((section) => section.id === pick));
+
+  /** Keep at least one whole section written ahead, so a locked or busy phone never runs dry. */
+  function writeAhead() {
+    if (!run || !ctx) return;
+    const list = playlist();
+    while (run.end - ctx.currentTime < 12) {
+      const section = list[run.next % list.length];
+      sing(run.choir, section, run.end, run.spb);
+      for (let beat = 0; beat < section.beats; beat++) {
+        tick(ctx, run.clicks, run.end + beat * run.spb, beat % 4 === 0);
+      }
+      run.timeline.push({ section, at: run.end });
+      run.end += section.beats * run.spb;
+      run.next++;
+    }
+  }
+
+  function play(from = 0) {
+    stop();
+    const context = audio();
+    release(humming);
+    humming = undefined;
+
+    const spb = 60 / (bpm * speed);
+    const start = context.currentTime + 0.15;
+    const choir = buildChoir(context, context.destination, on, start);
+    const counting = context.createGain();
+    counting.connect(choir.output);
+    for (let beat = 0; beat < COUNT_IN; beat++) tick(context, counting, start + beat * spb, beat === 0);
+    const clicks = context.createGain();
+    clicks.gain.value = click ? 1 : 0;
+    clicks.connect(choir.output);
+
+    run = { choir, clicks, spb, timeline: [], next: from, end: start + COUNT_IN * spb, timer: 0, frame: 0 };
+    writeAhead();
+    run.timer = window.setInterval(writeAhead, 500);
+    run.frame = requestAnimationFrame(follow);
+    playButton.textContent = 'Stop';
+  }
+
+  function stop() {
+    if (!run) return;
+    clearInterval(run.timer);
+    cancelAnimationFrame(run.frame);
+    release(run.choir);
+    run = undefined;
+    light(undefined, -1);
+    playButton.textContent = 'Play';
+  }
+
+  function show(id: string) {
+    for (const chart of all('[data-chart]')) chart.hidden = chart.dataset.chart !== id;
+  }
+
+  let lit = '';
+  function light(section: Section | undefined, syllable: number) {
+    const key = `${section?.id} ${syllable}`;
+    if (key === lit) return;
+    lit = key;
+    for (const old of all('.is-now')) old.classList.remove('is-now');
+    if (!section || syllable < 0) return;
+    for (const now of all(`[data-chart="${section.id}"] [data-syllable="${syllable}"]`)) now.classList.add('is-now');
+  }
+
+  /** Which section is sounding, allowing for how late the speaker (or a Bluetooth one) is. */
+  function here() {
+    if (!run || !ctx) return undefined;
+    const now = ctx.currentTime - (ctx.outputLatency || 0);
+    while (run.timeline.length > 1 && run.timeline[1].at <= now) run.timeline.shift();
+    const { section, at } = run.timeline[0];
+    return { section, beat: (now - at) / run.spb };
+  }
+
+  function follow() {
+    const spot = here();
+    if (!spot || !run) return;
+    show(spot.section.id);
+    light(spot.section, spot.section.syllables.findIndex(({ at, len }) => spot.beat >= at && spot.beat < at + len));
+    playButton.textContent = spot.beat < 0 && spot.beat >= -COUNT_IN ? String(COUNT_IN + 1 + Math.floor(spot.beat)) : 'Stop';
+    run.frame = requestAnimationFrame(follow);
+  }
+
+  function refresh() {
+    on.forEach((isOn, p) => {
+      root.querySelector(`[data-switch="${p}"]`)!.setAttribute('aria-checked', String(isOn));
+      const alone = isOn && on.filter(Boolean).length === 1;
+      root.querySelector(`[data-only="${p}"]`)!.setAttribute('aria-pressed', String(alone));
+      root.querySelector(`[data-row="${p}"]`)!.classList.toggle('is-off', !isOn);
+      for (const lane of all(`[data-lane="${p}"]`)) lane.classList.toggle('is-off', !isOn);
+      if (run && ctx) run.choir.voices[p].fader.gain.setTargetAtTime(isOn ? parts[p].level : 0, ctx.currentTime, 0.015);
+    });
+  }
+
+  const press = (buttons: HTMLElement[], chosen: HTMLElement) => {
+    for (const button of buttons) button.setAttribute('aria-pressed', String(button === chosen));
+  };
+
+  playButton.addEventListener('click', () => (run ? stop() : play()));
+
+  const picks = all('[data-pick]');
+  for (const button of picks) {
+    button.addEventListener('click', () => {
+      const playing = Boolean(run);
+      stop();
+      pick = button.dataset.pick!;
+      press(picks, button);
+      show(playlist()[0].id);
+      if (playing) play();
+    });
+  }
+
+  const speeds = all('[data-speed]');
+  for (const button of speeds) {
+    button.addEventListener('click', () => {
+      speed = Number(button.dataset.speed);
+      press(speeds, button);
+      // Pick up again from the line we were on.
+      const spot = here();
+      if (spot) play(Math.max(0, playlist().indexOf(spot.section)));
+    });
+  }
+
+  clickButton.addEventListener('click', () => {
+    click = !click;
+    clickButton.setAttribute('aria-pressed', String(click));
+    if (run && ctx) run.clicks.gain.setTargetAtTime(click ? 1 : 0, ctx.currentTime, 0.01);
+  });
+
+  for (const button of all('[data-switch]')) {
+    button.addEventListener('click', () => {
+      const p = Number(button.dataset.switch);
+      on[p] = !on[p];
+      refresh();
+    });
+  }
+
+  for (const button of all('[data-only]')) {
+    button.addEventListener('click', () => {
+      const p = Number(button.dataset.only);
+      const alone = on[p] && on.filter(Boolean).length === 1;
+      on.forEach((_, i) => { on[i] = alone || i === p; });
+      refresh();
+    });
+  }
+
+  root.querySelector('#everyone')!.addEventListener('click', () => {
+    on.fill(true);
+    refresh();
+  });
+
+  for (const button of all('[data-hum]')) {
+    button.addEventListener('click', () => {
+      stop();
+      const context = audio();
+      release(humming);
+      const p = Number(button.dataset.hum);
+      humming = hum(context, context.destination, p, notesFor(playlist()[0], p)[0], context.currentTime + 0.05);
+    });
+  }
+</script>
+
+<style>
+  .harmony {
+    max-width: 52rem;
+  }
+
+  .section-title {
+    margin-bottom: 0;
+    font-size: clamp(3.5rem, 13vw, 7rem);
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  [data-part="high"] { --part: #c0362c; }
+  [data-part="upper"] { --part: #8a5a00; }
+  [data-part="lead"] { --part: #111111; }
+  [data-part="lower"] { --part: #0f4f50; }
+  [data-part="bass"] { --part: #3b4f8f; }
+
+  /* ---------- Rows of small square buttons ---------- */
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.4rem;
+    margin: 1.5rem 0 1rem;
+  }
+
+  .tabs button,
+  .part-small {
+    min-height: 2.75rem;
+    padding: 0.3rem 0.8rem 0.35rem;
+    border: 2px solid var(--ink);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-display);
+    font-size: 1.2rem;
+    font-weight: 700;
+    line-height: 1;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .tabs button[aria-pressed="true"],
+  .part-small[aria-pressed="true"] {
+    background: var(--ink);
+    color: var(--white);
+  }
+
+  /* ---------- The notes ---------- */
+
+  .chart {
+    padding: 1rem clamp(0.5rem, 2vw, 1.25rem) 0.75rem;
+    background: var(--white);
+    border: 3px solid var(--ink);
+  }
+
+  .chart h2 {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2em;
+    margin-bottom: 0.75rem;
+    font-size: clamp(1.4rem, 5vw, 2rem);
+    line-height: 1;
+    text-wrap: balance;
+  }
+
+  .lane {
+    display: grid;
+    grid-template-columns: 2.3rem 1fr;
+    align-items: center;
+    margin-bottom: 5px;
+    transition: opacity 120ms ease;
+  }
+
+  .lane.is-off {
+    opacity: 0.18;
+  }
+
+  .lane-name {
+    color: var(--part);
+    font-family: var(--font-display);
+    font-size: 0.8rem;
+    font-weight: 700;
+    line-height: 1;
+    text-align: left;
+    text-transform: uppercase;
+  }
+
+  .lane-notes {
+    position: relative;
+  }
+
+  .note,
+  .word {
+    position: absolute;
+    font-family: var(--font-display);
+  }
+
+  .note {
+    height: 19px;
+    padding-right: 2px;
+  }
+
+  .note b {
+    display: block;
+    height: 100%;
+    background: var(--part);
+    color: var(--white);
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 18px;
+  }
+
+  .note.is-now b {
+    outline: 3px solid var(--part);
+    background: var(--white);
+    color: var(--part);
+    outline-offset: -3px;
+  }
+
+  .lane--words {
+    margin: 0;
+  }
+
+  .lane--words .lane-notes {
+    height: 1.5rem;
+  }
+
+  .word {
+    display: flex;
+    justify-content: center;
+    font-size: clamp(0.74rem, 3.1vw, 1.3rem);
+    font-weight: 600;
+    line-height: 1.5rem;
+    white-space: nowrap;
+  }
+
+  .word.is-now {
+    color: var(--orange);
+    font-weight: 700;
+  }
+
+  /* ---------- Play ---------- */
+
+  .transport {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    margin: 0 calc(-1 * var(--gutter));
+    padding: 0.9rem var(--gutter) calc(0.7rem + env(safe-area-inset-bottom));
+    background: var(--paper);
+  }
+
+  .play {
+    width: 100%;
+    max-width: 26rem;
+    touch-action: manipulation;
+  }
+
+  .speed {
+    margin: 0.6rem 0 0;
+  }
+
+  /* ---------- The five switches ---------- */
+
+  .parts {
+    list-style: none;
+    margin: 0.5rem 0 1.5rem;
+    padding: 0;
+    border-top: 3px solid var(--ink);
+    text-align: left;
+  }
+
+  .parts li {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.55rem 0;
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .part-switch {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+    min-height: 3rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .knob {
+    position: relative;
+    flex: none;
+    width: 3.1rem;
+    height: 1.8rem;
+    border: 3px solid var(--part);
+    background: var(--part);
+    transition: background 120ms ease;
+  }
+
+  .knob::after {
+    content: "";
+    position: absolute;
+    top: 0.15rem;
+    right: 0.15rem;
+    bottom: 0.15rem;
+    width: 1.05rem;
+    background: var(--white);
+  }
+
+  .is-off .knob {
+    background: transparent;
+  }
+
+  .is-off .knob::after {
+    right: auto;
+    left: 0.15rem;
+    background: var(--part);
+  }
+
+  .part-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .part-name {
+    color: var(--part);
+    font-family: var(--font-display);
+    font-size: 1.6rem;
+    font-weight: 700;
+    line-height: 1;
+    text-transform: uppercase;
+  }
+
+  .is-off .part-name {
+    opacity: 0.55;
+  }
+
+  .part-hint {
+    color: var(--muted);
+    font-size: 0.9rem;
+    line-height: 1.25;
+  }
+
+  .part-small {
+    padding-inline: 0.6rem;
+    font-size: 1.05rem;
+  }
+
+  .about-parts {
+    max-width: 34rem;
+    margin: 1.75rem auto 0;
+  }
+
+  .about-parts + .about-parts {
+    margin-top: 0.75rem;
+    color: var(--muted);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .lane,
+    .knob {
+      transition: none;
+    }
+  }
+</style>
