@@ -1,97 +1,55 @@
 /**
- * Five synth voices singing off one audio clock, so the parts can't drift.
- * Each voice is a buzzy tone through three vowel filters. The parts always
- * all run; switching one off only turns its volume down.
+ * Five parts on a real recorded piano, all on one audio clock, so they can't
+ * drift. The parts always all play; switching one off only turns it down.
+ *
+ * The recordings in /public/piano are the Salamander Grand Piano by
+ * Alexander Holm (CC BY 3.0), trimmed and made mono. There's one for every
+ * three semitones, so no note is shifted by more than one.
  */
-import { midi, notesFor, parts, type Section, type Vowel } from '../data/wake-up-call-harmony';
+import { midi, notesFor, parts, type Section } from '../data/wake-up-call-harmony';
 
-/** The three resonances that make each vowel, in Hz. */
-const FORMANTS: Record<Vowel, [number, number, number]> = {
-  a: [730, 1090, 2440],
-  e: [530, 1840, 2480],
-  i: [390, 1990, 2550],
-  ee: [290, 2200, 2900],
-  o: [540, 860, 2410],
-  u: [440, 1020, 2240],
-  oo: [330, 800, 2240],
-  uh: [620, 1190, 2390],
-  ae: [660, 1650, 2410],
-  er: [480, 1350, 1700]
-};
-const FORMANT_LEVELS = [1, 0.5, 0.22];
+const RECORDED: Record<string, number> = { fs2: 42, a2: 45, c3: 48, ds3: 51, fs3: 54, a3: 57, c4: 60, ds4: 63 };
 
-const hz = (note: string) => 440 * 2 ** ((midi(note) - 69) / 12);
+export type Piano = Map<number, AudioBuffer>;
 
-interface Voice {
-  tones: OscillatorNode[];
-  formants: BiquadFilterNode[];
-  envelope: GainNode;
-  /** The on/off switch. */
-  fader: GainNode;
+/** Fetch and decode the recordings. This can happen before anyone taps anything. */
+export async function loadPiano(): Promise<Piano> {
+  const decoder = new OfflineAudioContext(1, 1, 44100);
+  const recordings = await Promise.all(
+    Object.entries(RECORDED).map(async ([name, pitch]): Promise<[number, AudioBuffer]> => {
+      const response = await fetch(`/piano/${name}.mp3`);
+      if (!response.ok) throw new Error(`No recording for ${name}`);
+      const data = await response.arrayBuffer();
+      return [pitch, await new Promise<AudioBuffer>((done, fail) => { void decoder.decodeAudioData(data, done, fail); })];
+    })
+  );
+  return new Map(recordings);
 }
 
-export interface Choir {
-  voices: Voice[];
+export interface Ensemble {
+  /** One per part: the on/off switches. */
+  faders: GainNode[];
   output: GainNode;
+  piano: Piano;
+  playing: Set<AudioBufferSourceNode>;
 }
 
-/** Build the five voices, silent until they're given something to sing. */
-export function buildChoir(ctx: BaseAudioContext, destination: AudioNode, on: boolean[], startAt: number): Choir {
+/** Set up the five parts, with nothing to play yet. */
+export function buildEnsemble(ctx: BaseAudioContext, destination: AudioNode, piano: Piano, on: boolean[]): Ensemble {
   const output = ctx.createGain();
-  output.gain.value = 0.8;
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -12;
-  limiter.ratio.value = 8;
   // Headroom, so all five together don't crackle on a phone.
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -10;
+  limiter.ratio.value = 4;
+  limiter.attack.value = 0.004;
+  limiter.release.value = 0.2;
   const trim = ctx.createGain();
-  trim.gain.value = 0.72;
+  trim.gain.value = 1.5;
   output.connect(limiter).connect(trim).connect(destination);
 
-  const voices = parts.map((part, p) => {
-    const envelope = ctx.createGain();
-    envelope.gain.value = 0;
-
-    // A little vibrato, slightly different for each singer.
-    const vibrato = ctx.createOscillator();
-    vibrato.frequency.value = 4.7 + p * 0.17;
-    const depth = ctx.createGain();
-    depth.gain.value = 7;
-    vibrato.connect(depth);
-    vibrato.start(startAt);
-
-    const buzz = ctx.createGain();
-    buzz.gain.value = 0.5;
-    const tones = [-4, 4].map((detune) => {
-      const tone = ctx.createOscillator();
-      tone.type = 'sawtooth';
-      tone.detune.value = detune;
-      depth.connect(tone.detune);
-      tone.connect(buzz);
-      tone.start(startAt);
-      return tone;
-    });
-
-    const formants = FORMANT_LEVELS.map((level) => {
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.Q.value = 4;
-      const gain = ctx.createGain();
-      gain.gain.value = level * 1.6;
-      buzz.connect(filter).connect(gain).connect(envelope);
-      return filter;
-    });
-
-    // Some of the plain tone underneath, so the pitch is easy to find.
-    const body = ctx.createBiquadFilter();
-    body.type = 'lowpass';
-    body.frequency.value = 700;
-    const bodyGain = ctx.createGain();
-    bodyGain.gain.value = 0.55;
-    buzz.connect(body).connect(bodyGain).connect(envelope);
-
+  const faders = parts.map((part, p) => {
     const fader = ctx.createGain();
     fader.gain.value = on[p] ? part.level : 0;
-    envelope.connect(fader);
     if (ctx.createStereoPanner) {
       const pan = ctx.createStereoPanner();
       pan.pan.value = part.pan;
@@ -99,34 +57,39 @@ export function buildChoir(ctx: BaseAudioContext, destination: AudioNode, on: bo
     } else {
       fader.connect(output);
     }
-    return { tones, formants, envelope, fader };
+    return fader;
   });
 
-  return { voices, output };
+  return { faders, output, piano, playing: new Set() };
 }
 
-/** Write one pass of a section into the choir's future. `spb` is seconds per beat. */
-export function sing(choir: Choir, section: Section, startAt: number, spb: number) {
-  choir.voices.forEach((voice, p) => {
+/** Press one key, and let it go after `len` seconds. */
+export function strike(ctx: BaseAudioContext, ensemble: Ensemble, part: number, note: string, at: number, len: number) {
+  const pitch = midi(note);
+  const nearest = [...ensemble.piano.keys()].reduce((a, b) => (Math.abs(b - pitch) < Math.abs(a - pitch) ? b : a));
+  const source = ctx.createBufferSource();
+  source.buffer = ensemble.piano.get(nearest)!;
+  source.playbackRate.value = 2 ** ((pitch - nearest) / 12);
+  const damper = ctx.createGain();
+  damper.gain.setValueAtTime(1, at);
+  damper.gain.setTargetAtTime(0, at + len, 0.06);
+  source.connect(damper).connect(ensemble.faders[part]);
+  source.start(at);
+  source.stop(at + len + 0.5);
+  ensemble.playing.add(source);
+  source.onended = () => {
+    ensemble.playing.delete(source);
+    damper.disconnect();
+  };
+}
+
+/** Write one pass of a section into the future. `spb` is seconds per beat. */
+export function playSection(ctx: BaseAudioContext, ensemble: Ensemble, section: Section, startAt: number, spb: number) {
+  parts.forEach((_, p) => {
     const notes = notesFor(section, p);
     section.syllables.forEach((syllable, i) => {
-      const t = startAt + syllable.at * spb;
-      const end = t + syllable.len * spb;
-      const freq = hz(notes[i]);
-      for (const tone of voice.tones) tone.frequency.setTargetAtTime(freq, t, 0.012);
-
-      const from = FORMANTS[syllable.vowels[0]];
-      const to = FORMANTS[syllable.vowels[1] ?? syllable.vowels[0]];
-      voice.formants.forEach((filter, f) => {
-        filter.frequency.setTargetAtTime(from[f], t, 0.02);
-        if (to !== from) filter.frequency.setTargetAtTime(to[f], t + (end - t) * 0.55, 0.06);
-      });
-
-      // Let go just before the next syllable, so repeated notes are heard as separate words.
-      const gain = voice.envelope.gain;
-      gain.setTargetAtTime(1, t, 0.02);
-      gain.setTargetAtTime(0.75, t + 0.12, 0.25);
-      gain.setTargetAtTime(0, end - 0.07, 0.022);
+      // Let go a touch early, so repeated notes are heard as separate words.
+      strike(ctx, ensemble, p, notes[i], startAt + syllable.at * spb, syllable.len * spb - 0.04);
     });
   });
 }
@@ -142,15 +105,4 @@ export function tick(ctx: BaseAudioContext, destination: AudioNode, at: number, 
   osc.connect(gain).connect(destination);
   osc.start(at);
   osc.stop(at + 0.08);
-}
-
-/** Hold one note, for finding your pitch before you start. */
-export function hum(ctx: BaseAudioContext, destination: AudioNode, part: number, note: string, at: number) {
-  const choir = buildChoir(ctx, destination, parts.map((_, p) => p === part), at);
-  const voice = choir.voices[part];
-  for (const tone of voice.tones) tone.frequency.value = hz(note);
-  voice.formants.forEach((filter, f) => { filter.frequency.value = FORMANTS.oo[f]; });
-  voice.envelope.gain.setTargetAtTime(1, at, 0.03);
-  voice.envelope.gain.setTargetAtTime(0, at + 1.6, 0.12);
-  return choir;
 }
